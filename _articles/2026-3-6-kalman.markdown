@@ -1,0 +1,284 @@
+---
+layout: post
+title: "Meditations on the Kalman Filter"
+date: 2025-10-26
+author: Richard Barlian
+categories: state-space
+excerpt: "A derivation-driven history of hidden state, from Wiener to Mamba."
+---
+
+## Pre-Kálmán: Before Hidden State
+
+### Wiener Filter
+
+Before Kálmán, the dominant framework for signal estimation was the one Norbert Wiener laid out in the 1940s. The problem Wiener was solving is deceptively simple to state: you are observing a noisy signal $y(t) = s(t) + n(t)$, where $s(t)$ is the true signal you care about and $n(t)$ is noise. How do you best recover $s(t)$?
+
+Wiener's answer was to find a linear filter $h(t)$ such that the convolution $\hat{s}(t) = \int h(\tau) y(t - \tau) d\tau$ minimizes the mean squared error $\mathbb{E}[(s(t) - \hat{s}(t))^2]$. Setting the derivative of this objective to zero gives the **Wiener-Hopf equation**:
+
+$$R_{sy}(\tau) = \int h(t) R_{yy}(\tau - t) \, dt$$
+
+where $R_{sy}$ is the cross-correlation between the true signal and the observation, and $R_{yy}$ is the autocorrelation of the observation. In the frequency domain this becomes the elegant ratio:
+
+$$H(\omega) = \frac{S_{sy}(\omega)}{S_{yy}(\omega)}$$
+
+The filter is just the ratio of cross-spectral density to the power spectral density of the observation — essentially asking, at each frequency, how much of what I'm seeing is signal?
+
+The Wiener filter is optimal, but it has a fatal flaw for practical use: it is defined over the entire past of the signal. It is a _batch_ estimator. To use it, you need the full signal history, the true autocorrelation structure, and stationarity — the assumption that the statistical properties of the signal don't change over time. Real systems — aircraft, missiles, satellites — are emphatically not stationary. Their state evolves. Wiener had no concept of _state_.
+
+---
+
+## Kálmán's Insight: State, Belief, and Bayesian Updating
+
+### The Setup
+
+What Kálmán did in 1960 was to reframe the entire problem. Rather than asking "what filter best recovers a stationary signal from noise," he asked: "given that the world has an evolving hidden state, how should a rational agent update its belief about that state as new observations arrive?"
+
+This is a Bayesian question, and it is worth deriving it from scratch.
+
+Start with the most basic statement of probability: the joint probability of two events $A$ and $B$ can be written as:
+
+$$P(A, B) = P(A \mid B) P(B) = P(B \mid A) P(A)$$
+
+Rearranging the right two expressions gives **Bayes' theorem**:
+
+$$P(A \mid B) = \frac{P(B \mid A) \, P(A)}{P(B)}$$
+
+In the filtering context, let $A = x_t$ (the hidden state at time $t$) and $B = y_{1:t}$ (all observations up to time $t$). Then:
+
+$$p(x_t \mid y_{1:t}) = \frac{p(y_t \mid x_t) \, p(x_t \mid y_{1:t-1})}{p(y_t \mid y_{1:t-1})}$$
+
+The left side is the _posterior_ — our updated belief about the state. The first term in the numerator is the _likelihood_ — how probable is this observation given the state? The second term is the _prior_ — our belief before seeing $y_t$, obtained by propagating the previous posterior through the dynamics. The denominator is just a normalizing constant.
+
+This two-step structure — **predict** then **update** — is the skeleton of every filter that follows.
+
+### Kalman Filter
+
+Kálmán's key insight was that if the dynamics are linear and the noise is Gaussian, the posterior at every step is also Gaussian, and you never need to store the full distribution — just its mean and covariance.
+
+The model is:
+
+$$x_t = F x_{t-1} + w_t, \quad w_t \sim \mathcal{N}(0, Q)$$
+$$y_t = H x_t + v_t, \quad v_t \sim \mathcal{N}(0, R)$$
+
+where $F$ is the state transition matrix, $H$ is the observation matrix, $Q$ is process noise covariance, and $R$ is measurement noise covariance.
+
+The **predict** step propagates the current belief forward through the dynamics:
+
+$$\hat{x}_{t|t-1} = F \hat{x}_{t-1|t-1}$$
+$$P_{t|t-1} = F P_{t-1|t-1} F^\top + Q$$
+
+The **update** step incorporates the new observation. The innovation — the surprise in the new measurement — is:
+
+$$\tilde{y}_t = y_t - H \hat{x}_{t|t-1}$$
+
+And the **Kalman gain** is derived by minimizing the posterior covariance trace, i.e., finding the $K$ that makes us as certain as possible after incorporating the measurement:
+
+$$K_t = P_{t|t-1} H^\top (H P_{t|t-1} H^\top + R)^{-1}$$
+
+Intuitively: if $R$ is large (noisy measurements), the gain is small — we don't trust the observation much. If $P_{t|t-1}$ is large (we're uncertain about our prediction), the gain is large — we lean heavily on the new data. The posterior is then:
+
+$$\hat{x}_{t|t} = \hat{x}_{t|t-1} + K_t \tilde{y}_t$$
+$$P_{t|t} = (I - K_t H) P_{t|t-1}$$
+
+What Kálmán gave us that Wiener did not: a _recursive_ estimator that processes one observation at a time, works for non-stationary systems, and produces not just an estimate but a calibrated measure of uncertainty $P_{t|t}$.
+
+### Kalman-Bucy Filter
+
+Kálmán and Bucy extended this to continuous time in 1961. The dynamics become stochastic differential equations:
+
+$$dx = F x \, dt + G \, dw, \quad dw \sim \mathcal{N}(0, Q \, dt)$$
+$$dy = H x \, dt + dv, \quad dv \sim \mathcal{N}(0, R \, dt)$$
+
+The estimate evolves continuously as:
+
+$$d\hat{x} = F \hat{x} \, dt + K(dy - H \hat{x} \, dt)$$
+
+and the covariance satisfies the **Riccati equation**:
+
+$$\dot{P} = FP + PF^\top + GQG^\top - PH^\top R^{-1} HP$$
+
+The Riccati equation often converges to a steady state, meaning the Kalman gain stabilizes — the filter "learns" the right balance between prediction and observation, and then holds it. This was crucial for aerospace applications where you wanted a filter you could precompute and trust.
+
+---
+
+## When the World Refused to Be Linear
+
+### Extended Kalman Filter
+
+The classical Kalman filter breaks down the moment the dynamics or observation model become nonlinear — and almost everything in the real world is nonlinear. A spacecraft's orbital mechanics, an aircraft's aerodynamics, a robot's kinematic equations — none of these are linear maps.
+
+The Extended Kalman Filter (EKF) handles this with a blunt but often effective tool: linearize around the current estimate. Given nonlinear dynamics $x_t = f(x_{t-1}) + w_t$ and observations $y_t = h(x_t) + v_t$, the EKF computes the Jacobians:
+
+$$F_t = \frac{\partial f}{\partial x}\bigg|_{\hat{x}_{t-1}}, \quad H_t = \frac{\partial h}{\partial x}\bigg|_{\hat{x}_{t|t-1}}$$
+
+and then runs the standard Kalman equations with these local linear approximations substituted in. It works remarkably well when the nonlinearities are mild and the uncertainty is small — if your covariance ellipsoid is small enough, the local linear approximation is good. But it fails, sometimes catastrophically, when the system is highly nonlinear or the uncertainty is large, because the Jacobians can be wildly wrong representatives of the true nonlinear transformation.
+
+### Unscented Kalman Filter
+
+The Unscented Kalman Filter (UKF), introduced by Julier and Uhlmann in the 1990s, attacks the same problem from a different angle. Rather than linearizing the function, it approximates the _distribution_ more carefully.
+
+The key idea is the **unscented transform**: instead of propagating the mean through the nonlinear function and using Jacobians for the covariance, the UKF selects a small set of carefully chosen points called **sigma points** that exactly capture the mean and covariance of the prior distribution. These are propagated through the true nonlinear function, and the posterior mean and covariance are reconstructed from the transformed points.
+
+For an $n$-dimensional state, $2n + 1$ sigma points suffice. The result is accurate to third order in the Taylor expansion of the nonlinearity, compared to the EKF's first order. The UKF also avoids computing Jacobians entirely, which is valuable when the dynamics are complex or not differentiable in closed form.
+
+### Particle Filter
+
+Both the EKF and UKF still assume the posterior is roughly Gaussian. The **particle filter** drops this assumption entirely. It represents the posterior distribution as a set of $N$ weighted samples (particles):
+
+$$p(x_t \mid y_{1:t}) \approx \sum_{i=1}^{N} w_t^{(i)} \delta(x_t - x_t^{(i)})$$
+
+Each particle is a hypothesis about the current state. At every step, particles are propagated through the dynamics (with noise), reweighted by the likelihood of the new observation, and then resampled — particles in low-probability regions die out, particles in high-probability regions reproduce. As $N \to \infty$, the particle filter converges to the true Bayesian posterior regardless of the form of the dynamics or observation model.
+
+The particle filter is the most general nonlinear filter, but it pays for this generality with computational cost that grows with the dimensionality of the state. In low dimensions it is practical and powerful; in high dimensions, the number of particles needed to adequately cover the space becomes prohibitive — the curse of dimensionality strikes again.
+
+---
+
+## The Latent State Becomes a Machine Learning Concept
+
+### Hidden Markov Models
+
+By the 1960s and 70s, a parallel tradition was developing in statistics and speech processing. Rather than continuous state spaces and Gaussian noise, researchers working on speech recognition needed to model sequences where the hidden state was _discrete_ — a phoneme, a word, a linguistic unit.
+
+The **Hidden Markov Model** (HMM) formalizes this. The hidden state $z_t \in \{1, \ldots, K\}$ follows a Markov chain with transition matrix $A$, where $A_{ij} = P(z_t = j \mid z_{t-1} = i)$. The observation $y_t$ is emitted from the state according to an emission distribution $P(y_t \mid z_t)$.
+
+The filtering problem becomes: given observations $y_{1:T}$, compute $P(z_t \mid y_{1:t})$ — the posterior over discrete states. The solution is the **forward algorithm**, which is structurally identical to the Kalman filter's predict-update cycle, just for discrete distributions:
+
+$$\alpha_t(j) = P(z_t = j \mid y_{1:t}) \propto P(y_t \mid z_t = j) \sum_i \alpha_{t-1}(i) A_{ij}$$
+
+The Viterbi algorithm solves the decoding problem — finding the most likely state sequence — and the Baum-Welch algorithm (an instance of EM) learns the parameters $A$ and the emission distributions from data.
+
+HMMs were the foundation of speech recognition for decades, and they planted a crucial seed: the idea that a sequence model could learn a _compressed, hidden representation_ of its input. The state wasn't hand-engineered physics — it was learned from data.
+
+---
+
+## Learning the Dynamics Instead of Hand-Coding Them
+
+The Kalman filter and its extensions all required the dynamics $F$ (or $f$) to be specified by the engineer. This is fine when you have a physical model — Newton's laws, orbital mechanics, rigid body dynamics. But for sequences like language, audio, or financial data, there is no governing equation. The dynamics have to be _learned_ from data.
+
+### RNN
+
+The **Recurrent Neural Network** is the most direct attempt to learn a state-space model from data. The hidden state evolves as:
+
+$$h_t = \sigma(W_h h_{t-1} + W_x x_t + b)$$
+
+where $\sigma$ is a nonlinearity like $\tanh$, and the output is some function of $h_t$. This is structurally a nonlinear state-space model where the transition function $f(h_{t-1}, x_t) = \sigma(W_h h_{t-1} + W_x x_t + b)$ is parameterized by a neural network and learned end-to-end by backpropagation through time (BPTT).
+
+The RNN brought sequence modeling into the machine learning era. But it suffered from a fundamental pathology: gradients during BPTT either explode or vanish exponentially with sequence length, making it nearly impossible to learn long-range dependencies. The hidden state $h_t$ could only reliably carry information about the last few steps.
+
+### LSTM
+
+The **Long Short-Term Memory** network, introduced by Hochreiter and Schmidhuber in 1997, solved the vanishing gradient problem with an explicit architectural commitment: a _cell state_ $c_t$ that flows through time with only additive modifications, guarded by learned gates.
+
+The LSTM introduces three gates — forget, input, and output — each a sigmoid-activated linear function of $h_{t-1}$ and $x_t$:
+
+$$f_t = \sigma(W_f [h_{t-1}, x_t] + b_f) \quad \text{(forget gate)}$$
+$$i_t = \sigma(W_i [h_{t-1}, x_t] + b_i) \quad \text{(input gate)}$$
+$$o_t = \sigma(W_o [h_{t-1}, x_t] + b_o) \quad \text{(output gate)}$$
+
+The cell state update is:
+
+$$c_t = f_t \odot c_t + i_t \odot \tanh(W_c [h_{t-1}, x_t] + b_c)$$
+
+The forget gate decides what to erase from memory; the input gate decides what new information to write; the output gate controls what gets read out as $h_t = o_t \odot \tanh(c_t)$. Because the cell state is updated additively (not multiplicatively folded through a squashing nonlinearity), gradients can flow back through it without vanishing. The LSTM was the workhorse of sequence modeling for nearly two decades.
+
+### GRU
+
+The **Gated Recurrent Unit**, proposed by Cho et al. in 2014, is a streamlined variant of the LSTM that merges the cell state and hidden state into one, and replaces the three-gate architecture with two gates:
+
+$$r_t = \sigma(W_r [h_{t-1}, x_t]) \quad \text{(reset gate)}$$
+$$z_t = \sigma(W_z [h_{t-1}, x_t]) \quad \text{(update gate)}$$
+$$h_t = (1 - z_t) \odot h_{t-1} + z_t \odot \tanh(W [r_t \odot h_{t-1}, x_t])$$
+
+The update gate $z_t$ is a soft interpolation between the old hidden state and a candidate new state — structurally similar to the Kalman gain, which also interpolates between the prediction and the measurement. The GRU is computationally cheaper than the LSTM and often competitive in practice.
+
+---
+
+## Bringing Probability Back
+
+The RNN family learned dynamics, but threw away uncertainty. The hidden state $h_t$ is a point estimate — there is no covariance, no calibrated belief, no acknowledgment that the model might be wrong about the world. For safety-critical applications, this is a serious limitation.
+
+### Deep Kalman Filter
+
+The **Deep Kalman Filter** (Krishnan et al., 2015) bridges the two traditions. It keeps the Kalman filter's latent variable structure and probabilistic interpretation, but replaces the linear Gaussian dynamics with learned neural network approximations:
+
+$$z_t \sim \mathcal{N}(\mu_\theta(z_{t-1}, u_t),\, \Sigma_\phi(z_{t-1}, u_t))$$
+$$x_t \sim p_\psi(x_t \mid z_t)$$
+
+The transition and emission distributions are parameterized by neural networks, learned jointly using a variational lower bound (ELBO). Because the posterior over latent states is now intractable, an inference network $q_\lambda(z_t \mid x_{1:T})$ approximates it. The result is a model that has the expressiveness of deep learning but retains explicit uncertainty over the latent state — you know not just what the model thinks the state is, but how confident it is.
+
+### KalmanNet
+
+**KalmanNet** (Revach et al., 2021) takes a different hybridization approach. Rather than replacing the entire Kalman filter with a neural network, it keeps the Kalman filter's equations intact but _learns the Kalman gain_ $K_t$ using an RNN. The RNN observes the innovation $\tilde{y}_t = y_t - H\hat{x}_{t|t-1}$ and the state evolution, and outputs the gain directly.
+
+This is significant because the Kalman gain is where all the hard work happens — it requires knowing $Q$ and $R$, which in practice are unknown and may be non-stationary. By learning $K_t$ from data, KalmanNet can adapt to mismatched or unknown noise statistics while preserving the interpretable structure of the Kalman recursion. It also requires far less data than a fully black-box sequence model, because the known structure of the filter acts as a strong inductive bias.
+
+---
+
+## Continuous Hidden State
+
+### Neural ODE
+
+**Neural ODEs** (Chen et al., 2018) asked a simple question: what if, instead of discrete-time dynamics $h_t = f(h_{t-1})$, the hidden state evolved continuously?
+
+$$\frac{dh(t)}{dt} = f_\theta(h(t), t)$$
+
+where $f_\theta$ is a neural network. You specify an initial condition $h(t_0)$ and integrate forward using any ODE solver (Runge-Kutta, Dormand-Prince, etc.) to get $h(t_1)$. The key insight is that backpropagation through the ODE solver is feasible via the **adjoint method**, which computes gradients by solving a second ODE backward in time, using constant memory regardless of the number of integration steps.
+
+Neural ODEs are naturally suited for irregularly-sampled time series — unlike RNNs, which require a discrete time grid, you can evaluate the hidden state at any $t$. They also have a natural connection to the Kalman-Bucy filter: both describe continuously evolving hidden state, the difference being that Kalman-Bucy has a known linear dynamics function and explicit uncertainty, while Neural ODEs have a learned nonlinear one and no native uncertainty quantification.
+
+### Latent ODE
+
+The **Latent ODE** (Rubanova et al., 2019) combines Neural ODEs with the variational autoencoder framework to get probabilistic continuous-time sequence modeling. An RNN encoder reads the observed sequence (possibly irregularly sampled) and outputs a distribution over the initial latent state $z(t_0)$. The latent state then evolves according to a Neural ODE. A decoder maps the latent trajectory to observations at any queried time point.
+
+The result is a model that can: handle irregular sampling, interpolate between observations, extrapolate forward in time, and quantify uncertainty through the variational posterior. It is arguably the closest modern analog to the Kalman-Bucy filter — a continuous-time latent state model with probabilistic inference — but with learned rather than hand-specified dynamics.
+
+---
+
+## The Great Detour
+
+### Transformer
+
+In 2017, Vaswani et al. published _Attention is All You Need_, and the field largely stopped thinking about state. The **Transformer** eschews recurrence entirely. Rather than maintaining a hidden state that compresses the past, it attends directly to all previous tokens via **scaled dot-product attention**:
+
+$$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right) V$$
+
+where $Q$, $K$, $V$ are linear projections of the input. Every token can directly attend to every other token — there is no bottleneck hidden state, no vanishing gradient problem, no forgetting. The model pays full attention to the entire context.
+
+This works extraordinarily well for language, where long-range dependencies are common and the context length is manageable. But it has a structural cost: the attention matrix is $O(n^2)$ in sequence length, both in memory and computation. For a sequence of length $n = 100{,}000$, the attention matrix has $10^{10}$ entries. The Transformer trades the state-space model's constant-memory recurrence for quadratic-cost global attention.
+
+### Quantum Mechanics
+
+An unexpected place where these ideas converge: **quantum filtering**. The quantum state of a system evolves according to the Schrödinger equation — a linear, deterministic evolution in Hilbert space. When you make a measurement, the state "collapses" — a discontinuous update, structurally analogous to the Kalman update step. The quantum filtering problem (Belavkin, 1992) asks: given a stream of weak, noisy measurements on a quantum system, how do you maintain a best estimate of the quantum state?
+
+The result is the **quantum Kalman filter** (also called the stochastic master equation), a continuous-time equation for the density matrix $\rho_t$ that has the same predict-update skeleton as the classical Kalman-Bucy filter, with the classical covariance replaced by the quantum density matrix. The mathematics of Bayesian state estimation turns out to be universal — it doesn't care whether the hidden state is a position vector or a quantum wavefunction.
+
+---
+
+## The Return of State
+
+By the early 2020s, a tension had built up. Transformers were extraordinarily capable but fundamentally limited by quadratic attention cost. For long sequences — genomics, audio, time series, video — the quadratic scaling was prohibitive. The field began looking for ways to recover the efficiency of recurrent models while preserving the expressiveness that had made Transformers so powerful.
+
+### S4
+
+**S4** (Structured State Space Sequence model, Gu et al., 2021) returned explicitly to the language of state-space models. The core is a linear time-invariant system:
+
+$$\dot{x}(t) = Ax(t) + Bu(t)$$
+$$y(t) = Cx(t) + Du(t)$$
+
+This is exactly a Kalman-Bucy filter without the noise terms — a deterministic linear SSM. The innovation of S4 was parameterizing $A$ as a **HiPPO matrix** (High-order Polynomial Projection Operator), a specific structured matrix designed to optimally compress the history of $u(t)$ into $x(t)$ up to a polynomial approximation. This gives $x(t)$ a mathematically principled memory structure.
+
+The linear SSM can be computed efficiently in two ways: as a recurrence (linear in sequence length, constant memory, for inference) or as a convolution (parallelizable during training, using the Fast Fourier Transform). S4 achieved strong performance on the **Long Range Arena** benchmark — tasks requiring dependencies thousands of steps long — and did so in linear time. The hidden state was back.
+
+### Mamba
+
+**Mamba** (Gu and Dao, 2023) identified the key limitation of S4: because the system matrices $A$, $B$, $C$ are fixed (time-invariant), the model cannot selectively focus on or ignore different parts of the input. The convolution kernel is the same regardless of what the input contains — there is no input-dependent gating.
+
+Mamba makes $B$, $C$, and the step size $\Delta$ **functions of the input**:
+
+$$B_t = S_B(x_t), \quad C_t = S_C(x_t), \quad \Delta_t = \text{softplus}(S_\Delta(x_t))$$
+
+This makes the SSM **selective**: the model can learn, based on the content of the current input, how much to update the hidden state and how much to retain from the past. An input the model deems irrelevant can pass through with minimal state update; a critical token can trigger a large update. This is the SSM analog of the LSTM's gates — or, looked at another way, a learned, input-dependent Kalman gain.
+
+Mamba also introduced hardware-aware implementation through parallel scan algorithms that exploit the associativity of the SSM recurrence, achieving training speed competitive with Transformers while maintaining linear-time inference.
+
+The architecture closes a long circle. Kálmán's 1960 filter was a recursive state estimator with an optimal, noise-derived gain. Mamba is a recursive state estimator with a learned, input-derived gain. The intervening sixty years filled in the space between them: nonlinear extensions, discrete-state models, learned dynamics, probabilistic deep models, continuous-time neural networks, attention-based global memory, and finally a return to structured recurrence — each step responding to the limitations of the last, each one carrying forward some fragment of the original insight that the world has hidden state, and that the job of a sequence model is to track it.

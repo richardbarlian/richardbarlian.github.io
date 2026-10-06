@@ -23,7 +23,7 @@ author: Richard Barlian
 email: richard.barlian@gmail.com
 description: >- # this means to ignore newlines until "baseurl:"
   Richard Henry Barlian's AI blog. Join me as I explore unusual deep learning architectures and training methods.
-baseurl: "/research_blog"
+baseurl: "/"
 url: "https://richardbarlian.github.io"
 github_username: richardbarlian
 linkedin_username: richardbarlian
@@ -35,6 +35,19 @@ highlighter: rouge
 theme: minima
 plugins:
   - jekyll-seo-tag
+
+collections:
+  projects:
+    output: true
+    permalink: /projects/:name/
+  articles:
+    output: true
+    permalink: /articles/:name/
+
+header_pages:
+  - projects.md
+  - articles.md
+  - about.markdown
 
 # Exclude from processing.
 # The following items will not be processed, by default.
