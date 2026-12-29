@@ -430,6 +430,12 @@ class ViT(nn.Module):
         return self.head(self.ln(x[:, 0]))  # (batch_size, num_classes)
 ```
 
+<br>
+
+---
+
+<br>
+
 # SO (was it worth it)?
 
 I started out asking why anyone would reinvent the wheel. CNNs come with locality and translation equivariance built in, while a ViT has to learn much of that from data.
