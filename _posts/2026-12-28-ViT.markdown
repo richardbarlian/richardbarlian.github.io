@@ -1,0 +1,441 @@
+---
+layout: post
+title: "Attention is All I Need Too: a Vision Transformer Breakdown"
+date: 2026-12-28
+author: Richard Barlian
+categories: deep-learning computer-vision transformers
+excerpt: "Transformers revolutionized NLP. But can they understand images just as well? A breakdown of the Vision Transformer (ViT), exploring patch embeddings, positional encodings, self-attention, and how an architecture originally designed for language processing reshaped computer vision."
+---
+
+![ViT Diagram]({{ '/assets/ViT_diagram.png' | relative_url }}){: width="450" style="display:block; margin:0 auto;"}
+
+<figcaption style="text-align: center;">The diagram of the Vision Transformer, from the original paper "AN IMAGE IS WORTH 16X16 WORDS: TRANSFORMERS FOR IMAGE RECOGNITION AT SCALE"</figcaption>
+
+<br>
+
+---
+
+<br>
+
+> too much study, (whence & from extreame passion cometh madnesse) - Isaac Newton
+
+If you're anything like me, this warning becomes increasingly pertinent the deeper you go into deep learning research.
+I ignored Newton's advice and spent an afternoon squinting at $L$, $P$, $D$ and $\mathbf{E}$ in the Vision Transformer paper, and my rapidly receding hairline has proven him right. Nevertheless, like Zarathustra, I will now begin my down-going into the depths of this beast of an architecture.
+
+<br>
+
+---
+
+<br>
+
+# WHY (would anyone even use this)?
+
+The first question anyone should ask when they see this architecture is "WHY would ANYONE even think of doing this?" Convolutional Neural Networks (CNNs) have been around since the 1980s and have become the norm for image classification tasks.
+
+Meanwhile, Vision Transformers were first published around 2020. Armed with Multi-Headed Attention, popularized by the Transformer architecture which was originally made for translation, my first instinct in reading this paper was "why are we reinventing the wheel?"
+
+This is made even more discouraging when the paper itself says Vision Transformers performed worse than ResNets of comparable size **when trained on mid-sized datasets without strong regularization**, which they attributed to "lack[ing] some of the inductive biases inherent to CNNs, such as translation equivariance and locality."
+
+As a recap, inductive bias refers to the set of assumptions a machine-learning algorithm uses to generalize from training data to unseen examples. CNNs have two particularly useful inductive biases: locality and translation equivariance. Their convolutional filters operate on local regions of an image, allowing them to identify spatially recurring patterns regardless of their position.
+
+In layman's terms, CNNs theoretically have less to learn than ViTs. For instance, a CNN doesn't need to independently learn how to recognize a dog in every possible location of an image. If the same dog appears somewhere else, its feature maps will shift accordingly (**translation equivariance**). Furthermore, CNNs assume that useful visual features can be identified from small, neighboring regions of pixels, rather than requiring relationships between distant parts of an image to be learned from scratch (**locality**).
+
+Vision Transformers, on the other hand, lack these same built-in assumptions. By treating images as sequences of patches and applying self-attention, they can model relationships between patches regardless of their spatial proximity.
+
+This makes ViTs less data-efficient: they need considerably more training data to learn spatial relationships that CNNs already have an architectural predisposition towards learning.
+
+However, **when given sufficiently large datasets**, their ability to model global relationships without the same architectural constraints allows them to achieve excellent performance and compete with, or even **outperform, CNNs**. Hence, we discard the scythe for the nuclear bomb.
+
+<br>
+
+---
+
+<br>
+
+# WHAT (is going on)?
+
+## 1. Patchification
+
+In the original Transformer, our input is a sequence of $T$ tokens, each represented by a $C$-dimensional embedding. Stacking these embeddings gives us a matrix of shape $T \times C$, where $T$ is the sequence length and $C$ is the embedding dimension (`n_embd` in code).
+
+Vision Transformers follow essentially the same principle, except that instead of words, our tokens are image patches. Note that $H$ represents the height of the image in pixels, $W$ the width, and $C_{\text{in}}$ the number of input channels (3 for RGB).
+
+Given an image of dimensions $H \times W \times C_{\text{in}}$, we divide it into $N$ equally sized, non-overlapping patches, each of dimensions $P \times P \times C_{\text{in}}$. We then flatten each patch into a one-dimensional vector of length $P^2 \cdot C_{\text{in}}$ and project it into a $D$-dimensional embedding using a learned linear projection. The paper calls this projection $\mathbf{E} \in \mathbb{R}^{(P^2 \cdot C_\text{in}) \times D}$, a matrix that starts out random and is learned during training.
+
+Stacking these patch embeddings gives us a matrix of shape $N \times D$, where:
+
+- $N = \frac{HW}{P^2}$ is the number of patches.
+- $D$ is the embedding dimension.
+
+In other words, we've effectively turned an image into a sequence of tokens, just as we did with text in the original Transformer.
+
+### How do we do this in code?
+
+```python
+import torch
+import torch.nn as nn
+
+
+def create_patches(self, images, batch_size, H, W, P):
+    return torch.stack(
+        [
+            images[:, :, i * P : (i + 1) * P, j * P : (j + 1) * P].reshape(
+                batch_size, -1
+            )
+            for i in range(H // P)
+            for j in range(W // P)
+        ],
+        dim=1,
+    )  # (batch_size, N, (P^2 * C))
+```
+
+![Patchification Demo]({{ '/assets/cifar-10-patchification.png' | relative_url }}){: width="450" style="display:block; margin:0 auto;"}
+
+<figcaption style="text-align: center;">Patchification in action. Each patch is $P \times P$ where $P=4$ in this case. There will be $\frac{W}{P}$ columns of patches and $\frac{H}{P}$ rows of patches, leading to $N = \frac{HW}{P^2}$ patches.</figcaption>
+
+<br>
+
+### Unpacking the code
+
+The function takes a batch in PyTorch's channels-first layout, `(batch_size, C_in, H, W)`. For a given `i` and `j`, this slice cuts one square tile out of every image in the batch:
+
+```python
+images[:, :, i * P : (i + 1) * P, j * P : (j + 1) * P]  # (batch_size, C_in, P, P)
+```
+
+Here `i` picks the row of patches and `j` picks the column. Calling `.reshape(batch_size, -1)` then unrolls each tile into a vector of length $P^2 \cdot C_{\text{in}}$, and `torch.stack(..., dim=1)` lines up the $N$ vectors into a sequence.
+
+**Patches are read in row-major order.** Since `i` is the outer loop and `j` is the inner one, we sweep left to right across the top row of patches, then move down a row, like reading a page. The patch at grid position $(i, j)$ lands at index $n = i \cdot \frac{W}{P} + j$ (counting from zero).
+
+**Pixels are also flattened in row-major order.** The last dimension changes fastest, so we get the whole red patch row by row, then the green, then the blue. For a $2 \times 2$ RGB patch:
+
+$$[R_1, R_2, R_3, R_4, \; G_1, G_2, G_3, G_4, \; B_1, B_2, B_3, B_4]$$
+
+**Consistency matters more than the particular order.** We could interleave the channels as $[R_1, G_1, B_1, \dots]$ instead, and the model could learn exactly the same function by shuffling the rows of $\mathbf{E}$ to match. What we _can't_ do is change the order from one image to the next, because a given row of $\mathbf{E}$ must always correspond to the same pixel position and channel.
+
+Note that $H$ and $W$ should be divisible by $P$. Otherwise, `H // P` and `W // P` will silently drop the pixels at the bottom and right edges.
+
+### The linear projection
+
+The paper writes the image as $$\mathbf{x} \in \mathbb{R}^{H \times W \times C}$$ and the sequence of flattened patches as $$\mathbf{x}_p \in \mathbb{R}^{N \times (P^2 \cdot C)}$$. Here, $C$ is our $C_{\text{in}}$. The $n$-th patch is $\mathbf{x}_p^n$, and every patch is multiplied by the same matrix $\mathbf{E}$ such that $\mathbf{x}_p^n \mathbf{E} \in \mathbb{R}^{1 \times D}$.
+
+In code, the projection is a single layer with no bias (similar to the calculation of Q, K, and V later in the Attention Head):
+
+```python
+projection = nn.Linear(P * P * C_in, D, bias=False)
+embeddings = projection(patches)  # (batch_size, N, P^2 * C) -> (batch_size, N, D)
+```
+
+PyTorch stores `projection.weight` with shape `(D, P^2 * C)`, so it corresponds to $\mathbf{E}^\top$.
+
+These projected patches are most of the way to the Transformer's input. Equation 1 of the paper adds two more ingredients:
+
+$$\mathbf{z}_0 = [\mathbf{x}_{\text{class}}; \, \mathbf{x}_p^1 \mathbf{E}; \, \mathbf{x}_p^2 \mathbf{E}; \, \dots; \, \mathbf{x}_p^N \mathbf{E}] + \mathbf{E}_{pos}$$
+
+Here $$\mathbf{x}_{\text{class}}$$ is a learnable class token and $\mathbf{E}_{pos} \in \mathbb{R}^{(N+1) \times D}$ holds the position embeddings, which we'll tackle next.
+
+## 2. What is $$\mathbf{x}_{\text{class}}$$?
+
+If we have $N$ patches, why on earth would we feed the Transformer $N + 1$ tokens?
+
+Remember that our end goal is classification: one image in, one label out. The Transformer encoder, however, takes in a sequence of vectors and spits out a sequence of the same length. So which of those outputs should we use to decide whether we're looking at a dog?
+
+We could use a single patch's output, since attention lets it see the whole image. But it would carry a bias towards its own patch, and there's no good reason to favour one location over another. The authors instead borrow a trick from BERT and prepend an extra learnable token, $\mathbf{x}_{\text{class}} \in \mathbb{R}^{1 \times D}$, to the sequence:
+
+$$\mathbf{z}_0^0 = \mathbf{x}_{\text{class}}$$
+
+Here the subscript is the layer and the superscript is the position in the sequence.
+
+This token doesn't correspond to any part of the image. Think of it as a note-taker sitting in on a meeting between the patches. Through self-attention, it can gather information from every patch, layer after layer. After $L$ encoder layers, we take its final state, apply LayerNorm, and call that our image representation:
+
+$$\mathbf{y} = \text{LN}(\mathbf{z}_L^0)$$
+
+A classification head then turns $\mathbf{y}$ into class scores. In the paper, this head is an MLP with one hidden layer during pre-training, and a single linear layer during fine-tuning.
+
+Note that $$\mathbf{x}_{\text{class}}$$ is a parameter, so every image starts with the _same_ class token. It only becomes specific to an image once it starts attending to that image's patches.
+
+### In code
+
+```python
+# in __init__
+self.cls_token = nn.Parameter(torch.zeros(1, 1, D))
+
+# in forward, where embeddings is (batch_size, N, D)
+cls = self.cls_token.expand(batch_size, -1, -1)  # (batch_size, 1, D)
+tokens = torch.cat([cls, embeddings], dim=1)     # (batch_size, N + 1, D)
+```
+
+`expand` doesn't make separate copies of the token. All images in the batch share one set of weights, and gradients from each of them update it.
+
+### Do we actually need it?
+
+Not strictly. We could average the final patch outputs instead (global average pooling). The authors found that this works about as well, provided the learning rate is tuned accordingly. They kept the class token to stay close to the original Transformer.
+
+## 3. Where did that patch come from?
+
+We've chopped our image into patches and lined them up in row-major order. _We_ know that patch 0 is the top-left corner, but the Transformer doesn't.
+
+Self-attention compares tokens based on their contents, with no built-in notion of which came first. Without position information, we could shuffle the patches like a jigsaw puzzle and the class token's output would be exactly the same. That's a problem, since a face with its mouth on its forehead should probably not look identical to the model.
+
+The fix is to give every position its own learnable vector and add it to the token sitting there:
+
+$$\mathbf{z}_0 = [\mathbf{x}_{\text{class}}; \, \mathbf{x}_p^1 \mathbf{E}; \, \dots; \, \mathbf{x}_p^N \mathbf{E}] + \mathbf{E}_{pos}, \quad \mathbf{E}_{pos} \in \mathbb{R}^{(N+1) \times D}$$
+
+There are $N + 1$ rows because the class token gets a position too.
+
+### In code
+
+```python
+# in __init__
+self.pos_embd = nn.Embedding(self.N + 1, D)  # one vector per position
+
+# in forward, after prepending the class token
+positions = torch.arange(0, self.N + 1, device=x.device)  # (N + 1,)
+x = x + self.pos_embd(positions)  # (batch_size, N + 1, D)
+```
+
+`self.pos_embd(positions)` has shape `(N + 1, D)`, and broadcasting adds it to every image in the batch.
+
+### But images are 2D!
+
+Our indices $0, 1, 2, \dots$ say nothing explicit about rows and columns. With a $4 \times 4$ grid of patches, patches 3 and 4 have neighbouring indices but sit at opposite ends of the image. Patches 0 and 4 are vertical neighbours, yet the indices don't show it.
+
+The authors tried 2D-aware embeddings and found no significant gain over 1D. The model can learn the grid layout by itself: in the paper's visualisations, patches in the same row or column end up with similar position embeddings.
+
+## 4. Attention, finally
+
+Each token now knows _what_ it contains and _where_ it is, but it still knows nothing about the other tokens. Self-attention is how they talk to each other.
+
+Let $Z$ be our sequence: one token per row, $D$ features each, with the class token on top.
+
+$$
+Z =
+\left.
+\begin{bmatrix}
+\text{—}\,\mathbf{z}^0\,\text{—} \\
+\text{—}\,\mathbf{z}^1\,\text{—} \\
+\vdots \\
+\text{—}\,\mathbf{z}^N\,\text{—}
+\end{bmatrix}
+\right\} \; N+1 \text{ tokens}
+$$
+
+### Step 1: Project into queries, keys and values
+
+We multiply $Z$ by three learned matrices, $W_q, W_k, W_v \in \mathbb{R}^{D \times D_h}$:
+
+$$
+\color{royalblue}{Q = ZW_q}, \qquad
+\color{darkorange}{K = ZW_k}, \qquad
+\color{seagreen}{V = ZW_v}
+$$
+
+We still have one row per token, but each row now has $D_h$ entries. (In Appendix A, the paper places these weights side by side as a single matrix, $\mathbf{U}_{qkv} = [W_q \mid W_k \mid W_v]$, but I find this less intuitive.)
+
+### Step 2: Compare every query with every key
+
+Transposing $K$ turns each key into a column, so queries (rows) meet keys (columns):
+
+$$
+QK^\top =
+{\color{royalblue}
+\begin{bmatrix}
+\text{—}\,\mathbf{q}^0\,\text{—} \\
+\vdots \\
+\text{—}\,\mathbf{q}^N\,\text{—}
+\end{bmatrix}
+}
+{\color{darkorange}
+\begin{bmatrix}
+\vert & & \vert \\
+(\mathbf{k}^0)^\top & \cdots & (\mathbf{k}^N)^\top \\
+\vert & & \vert
+\end{bmatrix}
+}
+$$
+
+The result is $(N+1) \times (N+1)$. Row $i$, column $j$ scores how relevant token $j$ is to token $i$.
+
+### Step 3: Scale, then softmax each row
+
+We divide by $\sqrt{D_h}$ to stop large scores from saturating the softmax. Then we apply softmax along `dim=-1`, so **each row is normalised on its own**:
+
+$$
+A = \text{softmax}_{\text{row}}\left(\frac{QK^\top}{\sqrt{D_h}}\right)
+$$
+
+Row $i$ shows how token $i$ splits its attention across all the tokens, and sums to 1.
+
+### Step 4: Average the values
+
+Finally, we compute $\text{SA}(Z) = AV$. Row $i$ of the output is a weighted average of all the value vectors:
+
+$$
+\text{SA}(Z)^i = A_{i0}\,{\color{seagreen}\mathbf{v}^0} + A_{i1}\,{\color{seagreen}\mathbf{v}^1} + \dots + A_{iN}\,{\color{seagreen}\mathbf{v}^N}
+$$
+
+### In code
+
+```python
+class Head(nn.Module):
+    def __init__(self, D, D_h):
+        super().__init__()
+        self.W_q = nn.Linear(D, D_h, bias=False)
+        self.W_k = nn.Linear(D, D_h, bias=False)
+        self.W_v = nn.Linear(D, D_h, bias=False)
+
+    def forward(self, x):  # (batch_size, N+1, D)
+        Q = self.W_q(x)  # (batch_size, N+1, D_h)
+        K = self.W_k(x)  # (batch_size, N+1, D_h)
+        V = self.W_v(x)  # (batch_size, N+1, D_h)
+
+        scores = Q @ K.transpose(-2, -1) / K.shape[-1] ** 0.5  # (batch_size, N+1, N+1)
+        A = torch.softmax(scores, dim=-1)                      # each row sums to 1
+        return A @ V                                           # (batch_size, N+1, D_h)
+```
+
+If you've written a GPT, notice what's missing: there's **no causal mask**. An image has no "future" to hide, so every patch can attend to every other.
+
+## 5. Multi-headed attention
+
+One head gives each token one way of looking at the others. But patches can be related in many ways: similar colour, a continuing edge, parts of the same object. So we run $k$ heads in parallel, each with its own $W_q$, $W_k$ and $W_v$.
+
+(Careful: this $k$ is the _number of heads_, following the paper. It has nothing to do with the key vectors $\mathbf{k}$.)
+
+Each head outputs an $(N+1) \times D_h$ matrix. We concatenate them **side by side**, along the feature dimension:
+
+$$
+\text{Concat} =
+\left[\begin{array}{c|c|c|c}
+\text{SA}_1(Z) & \text{SA}_2(Z) & \cdots & \text{SA}_k(Z)
+\end{array}\right]
+\in \mathbb{R}^{(N+1) \times kD_h}
+$$
+
+The number of tokens stays the same, but each token's row gets longer. We then mix what the heads found using one more learned matrix:
+
+$$
+\text{MSA}(Z) = \text{Concat} \; U_{msa}, \qquad U_{msa} \in \mathbb{R}^{kD_h \times D}
+$$
+
+We usually set $D_h = D/k$, so that $kD_h = D$ and concatenating the heads gives us back an $(N+1) \times D$ matrix. For ViT-Base, $D = 768$ and $k = 12$, so each head works with $D_h = 64$ features, and $12 \times 64 = 768$. This keeps the compute roughly the same however many heads we use.
+
+$U_{msa}$ then mixes information across the heads. Its output is $(N+1) \times D$, the same shape as the input $Z$, so the two can be added in the residual connection.
+
+### In code
+
+```python
+class MultiHeadAttention(nn.Module):
+    def __init__(self, D, k):
+        super().__init__()
+        assert D % k == 0, "D must be divisible by the number of heads"
+        D_h = D // k
+        self.heads = nn.ModuleList([Head(D, D_h) for _ in range(k)])
+        self.U_msa = nn.Linear(k * D_h, D)
+
+    def forward(self, x):  # (batch_size, N+1, D)
+        out = torch.cat([head(x) for head in self.heads], dim=-1)  # (batch_size, N+1, k * D_h)
+        return self.U_msa(out)  # (batch_size, N+1, D)
+```
+
+Here `Head` is the module from the previous section.
+
+## 6. The encoder block
+
+Attention lets tokens communicate. A block follows that with an MLP, which lets each token process what it just gathered. Each step gets a LayerNorm and a residual connection:
+
+$$
+\mathbf{z}'_\ell = \text{MSA}(\text{LN}(\mathbf{z}_{\ell-1})) + \mathbf{z}_{\ell-1}
+$$
+
+$$
+\mathbf{z}_\ell = \text{MLP}(\text{LN}(\mathbf{z}'_\ell)) + \mathbf{z}'_\ell
+$$
+
+Inside block $\ell$, the $Z$ from section 4 is $\text{LN}(\mathbf{z}_{\ell-1})$.
+
+**LayerNorm** normalises each token across its $D$ features. **Residual connections** add the input back, so each sublayer only has to learn a change to it, and gradients have a direct path through the network.
+
+Note that ViT normalises _before_ each sublayer (pre-norm), whereas the original Transformer normalised after.
+
+### In code
+
+```python
+class Block(nn.Module):
+    def __init__(self, D, k, mlp_dim):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(D)
+        self.msa = MultiHeadAttention(D, k)
+        self.ln2 = nn.LayerNorm(D)
+        self.mlp = MLP(D, mlp_dim)
+
+    def forward(self, x):
+        x = x + self.msa(self.ln1(x))  # tokens communicate
+        x = x + self.mlp(self.ln2(x))  # each token computes
+        return x
+```
+
+## 7. The MLP
+
+The MLP is two linear layers with a GELU in between. It expands each token from $D$ to a wider hidden size, then brings it back down. In ViT-Base, that's $768 \to 3072 \to 768$.
+
+It acts on **each token independently**, using the same weights for all of them. No information moves between patches here.
+
+```python
+class MLP(nn.Module):
+    def __init__(self, D, mlp_dim):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(D, mlp_dim),
+            nn.GELU(),
+            nn.Linear(mlp_dim, D),
+        )
+
+    def forward(self, x):
+        return self.net(x)  # (batch_size, N+1, D)
+```
+
+Since a block's input and output have the same shape, we can stack $L$ of them:
+
+```python
+self.blocks = nn.Sequential(*[Block(D, k, mlp_dim) for _ in range(L)])
+```
+
+## 8. Putting it all together
+
+Patchify, project, prepend the class token, add positions, run $L$ blocks, and classify from the class token. This is a simplified version of the paper's model: it uses a single linear head and leaves out dropout.
+
+```python
+class ViT(nn.Module):
+    def __init__(self, P, C_in, N, D, k, mlp_dim, L, num_classes):
+        super().__init__()
+        self.P, self.N = P, N
+        self.projection = nn.Linear(P * P * C_in, D, bias=False)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, D))
+        self.pos_embd = nn.Embedding(N + 1, D)
+        self.blocks = nn.Sequential(*[Block(D, k, mlp_dim) for _ in range(L)])
+        self.ln = nn.LayerNorm(D)
+        self.head = nn.Linear(D, num_classes)
+
+    # create_patches from section 1 goes here
+
+    def forward(self, images):  # (batch_size, C_in, H, W)
+        batch_size, _, H, W = images.shape
+        patches = self.create_patches(images, batch_size, H, W, self.P)
+        x = self.projection(patches)  # (batch_size, N, D)
+        cls = self.cls_token.expand(batch_size, -1, -1)
+        x = torch.cat([cls, x], dim=1)  # (batch_size, N+1, D)
+        x = x + self.pos_embd(torch.arange(self.N + 1, device=x.device))
+        x = self.blocks(x)
+        return self.head(self.ln(x[:, 0]))  # (batch_size, num_classes)
+```
+
+# SO (was it worth it)?
+
+I started out asking why anyone would reinvent the wheel. CNNs come with locality and translation equivariance built in, while a ViT has to learn much of that from data.
+
+But the architecture itself is surprisingly simple. Cut an image into patches, treat them like words, and hand them to a Transformer encoder. There are no convolutions, and with enough pre-training data, it matches or beats strong CNNs.
+
+So no, you probably shouldn't throw away your CNN to train on a small dataset from scratch. But the paper shows that an idea built for translation can see remarkably well, given enough to look at.
+
+My receding hairline and I consider that a fair trade.
